@@ -1,0 +1,33 @@
+{
+  "active_key": "key1",
+  "auto_failover_on_429": true,
+  "api_keys": {
+    "key1": {
+      "api_key": "<YOUR_GEMINI_API_KEY_1>",
+      "label": "Primary Profile",
+      "budget_usd": 10.0,
+      "initial_spent_usd": 0.0,
+      "warn_ratio": 0.8
+    },
+    "key2": {
+      "api_key": "<YOUR_GEMINI_API_KEY_2>",
+      "label": "Backup Profile",
+      "budget_usd": 40.0,
+      "initial_spent_usd": 0.0,
+      "warn_ratio": 0.8
+    }
+  },
+  "default_model": "gemini-3.8-flash-tts",
+  "default_voice": "Leda",
+  "proxy_url": "",
+  "output_dir": "./outputs",
+  "queue_daemon": {
+    "queue_dir": "./tts_queue",
+    "output_dir": "./outputs",
+    "default_voice": "Leda",
+    "default_key_name": "key1",
+    "voice_aliases": {},
+    "custom_voice_failover_pairs": [],
+    "kanji_safe_fixes": {}
+  }
+}

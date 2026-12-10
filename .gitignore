@@ -1,0 +1,16 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+config.json
+config.json.bak*
+usage_log.jsonl
+outputs/
+tts_queue/
+dispatch_queue/
+dispatch_queue_group_bot/
+dispatch_runtime/
+*.wav
+*.mp3
+TTS_QUICKSTART.local.md
+TTS_QUEUE_SCHEMA.local.md
