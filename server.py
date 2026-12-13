@@ -1144,6 +1144,7 @@ def _record_and_format_usage(
     duration_seconds: float | None,
     output_path: str | None = None,
     failover_from: str | None = None,
+    meta_extra: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     now_utc = datetime.now(timezone.utc)
     metrics = _extract_usage_metrics(
@@ -1178,8 +1179,15 @@ def _record_and_format_usage(
     }
     if output_path:
         entry["file_name"] = Path(output_path).name
+        entry["output_path"] = str(output_path)
     if failover_from:
         entry["failover_from"] = failover_from
+    if isinstance(meta_extra, dict):
+        for k, v in meta_extra.items():
+            if v is not None and k not in entry and k not in ("api_key", "key", "raw_key"):
+                if isinstance(v, str) and not v.strip():
+                    continue
+                entry[k] = v
 
     log_path = _get_usage_log_path(cfg)
     _append_usage_entry(log_path, entry)
@@ -1718,6 +1726,13 @@ def _tool_create_voice(args: dict[str, Any]) -> dict[str, Any]:
         input_chars=len(prompt),
         duration_seconds=saved_duration,
         output_path=saved_path,
+        meta_extra={
+            "voice": result.get("id"),
+            "display_name": result.get("display_name") or args.get("display_name"),
+            "language_code": result.get("language_code") or args.get("language_code"),
+            "style": prompt,
+            "base_voice": base_voice or None,
+        },
     )
     result["usage"] = usage_out
     if warn_msg:
@@ -1925,6 +1940,13 @@ def _tool_generate_speech(args: dict[str, Any]) -> dict[str, Any]:
         duration_seconds=raw_duration,
         output_path=str(out_path),
         failover_from=failover_from,
+        meta_extra={
+            "voice": voice,
+            "language_code": language_code,
+            "style": style,
+            "text": text,
+            "pitch_shift": pitch_shift,
+        },
     )
     meta["usage"] = usage_out
     if warn_msg:
@@ -2003,6 +2025,12 @@ def _tool_generate_dialogue(args: dict[str, Any]) -> dict[str, Any]:
         duration_seconds=raw_duration,
         output_path=str(out_path),
         failover_from=failover_from,
+        meta_extra={
+            "language_code": language_code,
+            "speakers": speakers,
+            "turns": turns,
+            "pitch_shift": pitch_shift,
+        },
     )
     meta["usage"] = usage_out
     if warn_msg:

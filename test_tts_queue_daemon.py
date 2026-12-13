@@ -642,6 +642,179 @@ class TestTTSQueueDaemon(unittest.TestCase):
         )
         self.assertEqual(loaded["kanji_safe_fixes"]["蒼"], "あおい")
 
+    def test_8_phase1_async_notify_outbox_coalesce_busy_dedup_circuit_breaker(self) -> None:
+        from tts_queue_daemon import NotifyOutboxWorker, normalize_notify_config
+
+        # 1. Config normalization & UUID validation
+        conv_uuid = "30ffb898-df5c-4e06-affd-d589699eb2be"
+        cfg = normalize_notify_config(conv_uuid)
+        assert cfg is not None
+        self.assertEqual(cfg["conversation_id"], conv_uuid)
+        self.assertEqual(cfg["events"], ["ready_for_qc", "done", "failed"])
+        with self.assertRaises(ValueError):
+            normalize_notify_config({"conversation_id": "not-a-uuid"})
+
+        # 2. Controlled virtual clock + mock sender testing coalesce, busy deferral, dedup, and 0% quota circuit breaker
+        clock = [1_700_000_000_000]
+        sent_batches: list[dict[str, Any]] = []
+        mode_queue = ["busy", "ok", "quota"]
+
+        def fake_sender(ttype: str, tkey: str, items: list[dict[str, Any]], meta: dict[str, Any]) -> dict[str, Any]:
+            behavior = mode_queue.pop(0) if mode_queue else "ok"
+            if behavior == "busy":
+                return {"ok": False, "deferred": True, "busy": True, "reason": "session_busy"}
+            if behavior == "quota":
+                return {"ok": False, "deferred": True, "quota_blocked": True, "reason": "quota_exhausted", "resetAtMs": clock[0] + 45_000}
+            sent_batches.append({"ttype": ttype, "tkey": tkey, "items": items, "message": meta["message"]})
+            return {"ok": True, "modelLabel": "TestModel"}
+
+        srv = FakeTTSServer(amplitude=0.15)
+        daemon = TTSQueueDaemon(
+            queue_root=self.queue_root,
+            output_root=self.output_root,
+            dispatch_main_dir=self.dispatch_main,
+            dispatch_group_bot_dir=self.dispatch_gbot,
+            qq_runtime_dir=self.qq_runtime,
+            sfx_dir=self.sfx_dir,
+            tts_server=srv,
+            notify_sender=fake_sender,
+        )
+        daemon.notifier._now_ms = lambda: clock[0]
+        daemon.ensure_dirs()
+
+        # Enqueue 2 rapid jobs within 200ms -> should coalesce into 1 notification after 800ms window!
+        j1 = {"job_id": "notify_j1", "mode": "single", "qc_mode": "stage_for_qc", "voice": "Leda", "style": "Soft tone.", "text": "いち", "notify": {"conversation_id": conv_uuid, "coalesce_ms": 800}}
+        j2 = {"job_id": "notify_j2", "mode": "single", "qc_mode": "stage_for_qc", "voice": "Leda", "style": "Soft tone.", "text": "に", "notify": {"conversation_id": conv_uuid, "coalesce_ms": 800}}
+        atomic_write_json(self.queue_root / "pending" / "notify_j1.json", j1)
+        daemon.process_file(self.queue_root / "pending" / "notify_j1.json")
+        clock[0] += 200
+        atomic_write_json(self.queue_root / "pending" / "notify_j2.json", j2)
+        daemon.process_file(self.queue_root / "pending" / "notify_j2.json")
+
+        # Within coalesce window -> should hold!
+        out_hold = daemon.notifier.flush_once(ignore_coalesce=False)
+        self.assertEqual(out_hold[0]["action"], "coalescing")
+        self.assertEqual(len(sent_batches), 0)
+
+        # Past coalesce window -> 1st attempt sees session_busy (defers without burning retries!)
+        clock[0] += 900
+        out_busy = daemon.notifier.flush_once(ignore_coalesce=False)
+        self.assertEqual(out_busy[0]["action"], "deferred_busy")
+        self.assertEqual(len(sent_batches), 0)
+
+        # Advance past busy_retry_sec (1.5s) -> delivers BOTH jobs coalesced into 1 single message!
+        clock[0] += 1600
+        out_ok = daemon.notifier.flush_once(ignore_coalesce=False)
+        self.assertEqual(out_ok[0]["action"], "delivered")
+        self.assertEqual(out_ok[0]["count"], 2)
+        self.assertEqual(len(sent_batches), 1)
+        self.assertIn("共2条", sent_batches[0]["message"])
+        self.assertIn("notify_j1", sent_batches[0]["message"])
+        self.assertIn("notify_j2", sent_batches[0]["message"])
+
+        # Idempotent dedup: re-enqueuing exact same payload is skipped!
+        res_j1 = json.loads((self.queue_root / "ready_for_qc" / "notify_j1.result.json").read_text(encoding="utf-8"))
+        enq_dup = daemon.notifier.enqueue(
+            cfg,
+            {"job_id": "notify_j1", "event": "ready_for_qc", "completed_at": res_j1["completed_at"]},
+        )
+        self.assertEqual(enq_dup, [], "Duplicate (target, job_id, event, completed_at) must be dedup-skipped!")
+
+        # Quota circuit breaker: 3rd attempt hits quota_blocked -> opens circuit & suppresses spam during cooldown
+        daemon.notifier.enqueue(cfg, {"job_id": "notify_j3", "event": "failed", "error": "boom", "failed_at": "2026-12-13T00:00:00Z"})
+        clock[0] += 1000
+        out_cb = daemon.notifier.flush_once(ignore_coalesce=False)
+        self.assertEqual(out_cb[0]["action"], "circuit_breaker_open")
+        clock[0] += 5000
+        out_still_open = daemon.notifier.flush_once(ignore_coalesce=False)
+        self.assertEqual(out_still_open[0]["action"], "circuit_open")
+
+    def test_9_phase2_binaural_360_target_mean_tame_clicks_and_se_cocoon(self) -> None:
+        # Prepare a fake TTS server that returns VERY different loudness per segment (loud -12dB vs quiet -31dB!)
+        class VariableLoudnessTTSServer(FakeTTSServer):
+            def _tool_generate_speech(self, args: dict[str, Any]) -> dict[str, Any]:
+                self.calls.append(dict(args))
+                out_p = Path(args["output_path"])
+                # Alternate loud (0.35 ~ -12dB) and quiet (0.04 ~ -31dB)
+                amp = 0.35 if (len(self.calls) % 2 == 1) else 0.04
+                make_sine_wav(out_p, duration_sec=2.2, freq_hz=360.0 + 40.0 * len(self.calls), amplitude=amp, sample_rate=24000, channels=1)
+                return {
+                    "output_path": str(out_p),
+                    "duration_seconds": 2.2,
+                    "sample_rate_hz": 24000,
+                    "channels": 1,
+                    "usage": {"key_name": args.get("key_name") or "key1", "cost_usd": 0.002, "key_remaining_usd": 9.0},
+                }
+
+        srv = VariableLoudnessTTSServer()
+        daemon = self._make_daemon(srv)
+        daemon.ensure_dirs()
+
+        breath_stem = make_sine_wav(self.tmp / "se_breath_a.wav", duration_sec=6.0, freq_hz=220.0, amplitude=0.06, sample_rate=44100, channels=1)
+        wet_stem = make_sine_wav(self.tmp / "se_wet.wav", duration_sec=5.0, freq_hz=480.0, amplitude=0.12, sample_rate=44100, channels=1)
+
+        job = {
+            "job_id": "binaural_360_test_01",
+            "mode": "concat",
+            "qc_mode": "stage_for_qc",
+            "audio": {
+                "format": "mp3",
+                "sample_rate": 44100,
+                "gap_ms": 250,
+                "pan_profile": "binaural_360",
+                "vocal_preset": "whisper_clean",
+                "tame_clicks": True,
+                "normalize": {
+                    "mode": "target_mean",
+                    "target_mean_db": -27.5,
+                    "max_boost_db": 6.0,
+                    "max_cut_db": 18.0,
+                },
+                "se_stems": {
+                    "breath_a": {"path": str(breath_stem), "highpass_hz": 120, "lowpass_hz": 7200, "tame_limit": 0.18, "target_mean_db": -41.0, "role": "breath"},
+                    "breath_tts": {"tts": {"voice": "Achernar", "style": "Soft breath only.", "text": "<breath>"}, "target_mean_db": -41.5, "role": "breath"},
+                    "wet": {"path": str(wet_stem), "highpass_hz": 180, "lowpass_hz": 2800, "target_mean_db": -42.5, "role": "wet"},
+                    "missing_optional": {"path": str(self.tmp / "does_not_exist.wav"), "role": "breath"},
+                },
+                "se_cocoon": {
+                    "mode": "auto_opposite",
+                    "breath_stems": ["breath_a", "breath_tts"],
+                    "wet_stem": "wet",
+                    "layers_per_turn": 2,
+                    "include_wet_on": ["l", "ml", "mr"],
+                    "breath_gain_db": -1.0,
+                    "wet_gain_db": -1.5,
+                },
+            },
+            "segments": [
+                {"idx": 1, "role": "lead", "voice": "Leda", "pan": "C", "style": "Soft whisper.", "text": "<whispering> まんなか"},
+                {"idx": 2, "role": "left_ear", "voice": "Achernar", "pan": "L", "style": "Soft whisper.", "text": "<whispering> ひだり"},
+                {"idx": 3, "role": "mid_right", "voice": "Despina", "pan": "MR", "style": "Soft whisper.", "text": "<whispering> みぎうしろ", "se_layers": [{"stem": "breath_a", "pan": "L", "trim_start": 0.2, "duration": 1.2, "offset_sec": 0.3, "gain_db": -1.5}]},
+            ],
+        }
+        atomic_write_json(self.queue_root / "pending" / "binaural_360_test_01.json", job)
+        res = daemon.drain_once()[0]
+
+        self.assertTrue(res["ok"], f"Binaural 360 job failed: {res}")
+        self.assertEqual(res["status"], "ready_for_qc")
+        # 1. Verify bidirectional target_mean leveling pulled loud (-12dB) and quiet (-31dB) close together!
+        seg1_mean = res["segments"][0]["mean_volume_db"]
+        seg2_mean = res["segments"][1]["mean_volume_db"]
+        self.assertLess(abs(seg1_mean - seg2_mean), 3.0, f"Loud/quiet segments not leveled: seg1={seg1_mean}, seg2={seg2_mean}")
+        self.assertLess(res["segments"][0]["boost_applied_db"], -5.0, "Loud segment should have been attenuated")
+        self.assertGreater(res["segments"][1]["boost_applied_db"], 2.0, "Quiet segment should have been boosted")
+
+        # 2. Verify stereo 44100Hz mp3 + -filter_complex_script + SE cocoon + missing stem graceful warning
+        out_mp3 = Path(res["output_audio"])
+        self.assertTrue(out_mp3.is_file() and out_mp3.suffix == ".mp3")
+        self.assertEqual(res["final_metrics"]["channels"], 2)
+        self.assertEqual(res["final_metrics"]["sample_rate_hz"], 44100)
+        bt = res["binaural_timeline"]
+        self.assertTrue(Path(bt["filter_script"]).is_file())
+        self.assertEqual(len(bt["timeline"]), 3)
+        self.assertGreaterEqual(bt["se_event_count"], 4)
+        self.assertTrue(any("missing_optional" in w for w in res["qc_warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -32,8 +32,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -139,8 +142,14 @@ def load_daemon_settings(config_path: Path | None = None) -> dict[str, Any]:
     )
     qq_runtime_dir = _pick_path("QQ_ANTIGRAVITY_RUNTIME_DIR", "qq_runtime_dir", MCP_DIR / "dispatch_runtime")
     dispatch_ctl_path = _pick_path("QQ_DISPATCH_CTL", "dispatch_ctl_path", MCP_DIR / "tools" / "dispatch_ctl.cjs")
+    wake_notify_script = _pick_path(
+        "QQ_WAKE_NOTIFY_SCRIPT",
+        "wake_notify_script",
+        dispatch_ctl_path.parent / "wake_session_notify.cjs",
+    )
     node_exe = _pick_path("QQ_NODE24_EXE", "node_exe", MCP_DIR / "runtime" / "node.exe")
     sfx_dir = _pick_path("QQ_SFX_DIR", "sfx_dir", MCP_DIR / "sfx_lib")
+    default_notify = dict(qd.get("notify")) if isinstance(qd.get("notify"), dict) else {}
 
     raw_ffmpeg = os.environ.get("FFMPEG_PATH", "").strip() or str(qd.get("ffmpeg_path") or "").strip()
     raw_ffprobe = os.environ.get("FFPROBE_PATH", "").strip() or str(qd.get("ffprobe_path") or "").strip()
@@ -204,6 +213,8 @@ def load_daemon_settings(config_path: Path | None = None) -> dict[str, Any]:
         "dispatch_group_bot_dir": dispatch_group_bot_dir,
         "qq_runtime_dir": qq_runtime_dir,
         "dispatch_ctl_path": dispatch_ctl_path,
+        "wake_notify_script": wake_notify_script,
+        "default_notify": default_notify,
         "node_exe": node_exe,
         "sfx_dir": sfx_dir,
         "ffmpeg_path": ffmpeg_path,
@@ -225,6 +236,7 @@ DEFAULT_DISPATCH_MAIN_DIR: Path = _BOOT_SETTINGS["dispatch_main_dir"]
 DEFAULT_DISPATCH_GROUP_BOT_DIR: Path = _BOOT_SETTINGS["dispatch_group_bot_dir"]
 DEFAULT_QQ_RUNTIME_DIR: Path = _BOOT_SETTINGS["qq_runtime_dir"]
 DEFAULT_DISPATCH_CTL: Path = _BOOT_SETTINGS["dispatch_ctl_path"]
+DEFAULT_WAKE_NOTIFY_SCRIPT: Path = _BOOT_SETTINGS["wake_notify_script"]
 DEFAULT_NODE24_EXE: Path = _BOOT_SETTINGS["node_exe"]
 DEFAULT_SFX_DIR: Path = _BOOT_SETTINGS["sfx_dir"]
 VOICE_ALIASES: dict[str, dict[str, str]] = _BOOT_SETTINGS["voice_aliases"]
@@ -238,14 +250,63 @@ CLOSING_TAG_RE = re.compile(
 PAN_PRESETS: dict[str, float] = {
     "hard_left": -1.0,
     "left": -0.75,
+    "l": -0.75,
     "soft_left": -0.45,
+    "ml": -0.55,
+    "mid_left": -0.55,
+    "cl": -0.35,
+    "center_left": -0.35,
     "center": 0.0,
     "centre": 0.0,
+    "c": 0.0,
     "mid": 0.0,
+    "cr": 0.35,
+    "center_right": 0.35,
     "soft_right": 0.45,
+    "mr": 0.55,
+    "mid_right": 0.55,
     "right": 0.75,
+    "r": 0.75,
     "hard_right": 1.0,
 }
+
+# Equal-energy binaural crossfeed matrix (prevents center +3dB loudness jump & fatiguing hard-L/R)
+BINAURAL_360_PAN_MAP: dict[str, tuple[float, float]] = {
+    "hard_left": (1.00, 0.04),
+    "l": (0.96, 0.16),
+    "left": (0.96, 0.16),
+    "ml": (0.86, 0.38),
+    "mid_left": (0.86, 0.38),
+    "soft_left": (0.86, 0.38),
+    "cl": (0.82, 0.52),
+    "center_left": (0.82, 0.52),
+    "c": (0.72, 0.72),
+    "center": (0.72, 0.72),
+    "centre": (0.72, 0.72),
+    "mid": (0.72, 0.72),
+    "cr": (0.52, 0.82),
+    "center_right": (0.52, 0.82),
+    "mr": (0.38, 0.86),
+    "mid_right": (0.38, 0.86),
+    "soft_right": (0.38, 0.86),
+    "r": (0.16, 0.96),
+    "right": (0.16, 0.96),
+    "hard_right": (0.04, 1.00),
+}
+
+OPPOSITE_EAR_MAP: dict[str, list[str]] = {
+    "l": ["r", "mr"],
+    "hard_left": ["r", "mr"],
+    "ml": ["r", "mr"],
+    "cl": ["r", "mr"],
+    "c": ["l", "r"],
+    "cr": ["l", "ml"],
+    "mr": ["l", "ml"],
+    "r": ["l", "ml"],
+    "hard_right": ["l", "ml"],
+}
+
+ANTIGRAVITY_UUID_RE = re.compile(r"^[a-f0-9-]{36}$", flags=re.IGNORECASE)
 
 DEFAULT_SAFE_ASMR_NORMALIZE: dict[str, Any] = {
     "mode": "safe_asmr",
@@ -464,34 +525,71 @@ def resolve_voice_and_key(
     return resolved_voice, resolved_key, alias_label
 
 
-def parse_pan_spec(raw_pan: Any) -> dict[str, Any] | None:
-    """Parse segment pan specification into static (-1.0..1.0) or dynamic sweep."""
+def parse_pan_spec(raw_pan: Any, *, pan_profile: str = "standard") -> dict[str, Any] | None:
+    """Parse segment pan specification into static (-1.0..1.0), explicit (L,R) matrix, or dynamic sweep."""
     if raw_pan is None:
         return None
     if isinstance(raw_pan, bool):
         raise ValueError(f"Invalid pan value: {raw_pan}")
+    prof = str(pan_profile or "standard").strip().lower()
+    if isinstance(raw_pan, (list, tuple)) and len(raw_pan) == 2:
+        lg, rg = float(raw_pan[0]), float(raw_pan[1])
+        if not (math.isfinite(lg) and math.isfinite(rg) and 0.0 <= lg <= 1.5 and 0.0 <= rg <= 1.5):
+            raise ValueError(f"Explicit [L, R] pan gains must be in [0.0, 1.5], got {raw_pan}")
+        return {"kind": "matrix", "l": round(lg, 4), "r": round(rg, 4), "pos": "custom"}
     if isinstance(raw_pan, (int, float)):
         val = float(raw_pan)
         if not math.isfinite(val) or val < -1.0 or val > 1.0:
             raise ValueError(f"Numeric pan must be in [-1.0, 1.0], got {raw_pan}")
-        return {"kind": "static", "value": round(val, 4)}
-    s = str(raw_pan).strip().lower()
+        if prof == "binaural_360":
+            # Smooth equal-energy crossfeed mapping [-1..1] -> L/R gains around ~0.96/0.16..0.72/0.72..0.16/0.96
+            theta = (val + 1.0) * math.pi / 4.0
+            lg = round(max(0.14, min(0.98, math.cos(theta) * 1.02)), 4)
+            rg = round(max(0.14, min(0.98, math.sin(theta) * 1.02)), 4)
+            pos = "l" if val <= -0.6 else ("ml" if val <= -0.2 else ("r" if val >= 0.6 else ("mr" if val >= 0.2 else "c")))
+            return {"kind": "matrix", "l": lg, "r": rg, "pos": pos}
+        return {"kind": "static", "value": round(val, 4), "pos": "c"}
+    s = str(raw_pan).strip()
     if not s:
         return None
-    if s in ("sweep_lr", "left_to_right", "l2r"):
-        return {"kind": "sweep", "direction": "lr"}
-    if s in ("sweep_rl", "right_to_left", "r2l"):
-        return {"kind": "sweep", "direction": "rl"}
-    if s in PAN_PRESETS:
-        return {"kind": "static", "value": PAN_PRESETS[s]}
+    s_low = s.lower()
+    if s_low.startswith("pan=stereo|") or ("c0=" in s_low and "c1=" in s_low):
+        expr = s if s_low.startswith("pan=stereo|") else f"pan=stereo|{s}"
+        return {"kind": "raw", "expr": expr, "pos": "custom"}
+    if s_low in ("sweep_lr", "left_to_right", "l2r"):
+        return {"kind": "sweep", "direction": "lr", "pos": "c"}
+    if s_low in ("sweep_rl", "right_to_left", "r2l"):
+        return {"kind": "sweep", "direction": "rl", "pos": "c"}
+    if prof == "binaural_360" and s_low in BINAURAL_360_PAN_MAP:
+        lg, rg = BINAURAL_360_PAN_MAP[s_low]
+        norm_pos = (
+            "l" if s_low in ("l", "left") else
+            "r" if s_low in ("r", "right") else
+            "ml" if s_low in ("ml", "mid_left", "soft_left") else
+            "mr" if s_low in ("mr", "mid_right", "soft_right") else
+            "cl" if s_low in ("cl", "center_left") else
+            "cr" if s_low in ("cr", "center_right") else
+            "c" if s_low in ("c", "center", "centre", "mid") else s_low
+        )
+        return {"kind": "matrix", "l": lg, "r": rg, "pos": norm_pos}
+    if s_low in PAN_PRESETS:
+        norm_pos = (
+            "l" if s_low in ("l", "left", "hard_left") else
+            "r" if s_low in ("r", "right", "hard_right") else
+            "ml" if s_low in ("ml", "mid_left", "soft_left") else
+            "mr" if s_low in ("mr", "mid_right", "soft_right") else
+            "cl" if s_low in ("cl", "center_left") else
+            "cr" if s_low in ("cr", "center_right") else "c"
+        )
+        return {"kind": "static", "value": PAN_PRESETS[s_low], "pos": norm_pos}
     try:
-        val = float(s)
+        val = float(s_low)
         if not math.isfinite(val) or val < -1.0 or val > 1.0:
             raise ValueError
-        return {"kind": "static", "value": round(val, 4)}
+        return parse_pan_spec(val, pan_profile=prof)
     except ValueError as exc:
         raise ValueError(
-            f"Unsupported pan '{raw_pan}'. Expected -1.0..1.0, left/right/center/soft_left/soft_right/hard_left/hard_right/sweep_lr/sweep_rl."
+            f"Unsupported pan '{raw_pan}'. Expected -1.0..1.0, [L,R], L/ML/CL/C/CR/MR/R, left/right/center/soft_left/soft_right/hard_left/hard_right/sweep_lr/sweep_rl."
         ) from exc
 
 
@@ -715,6 +813,20 @@ def _compute_auto_boost_db(mean_v: float, max_v: float, norm_cfg: dict[str, Any]
             if boost > min_apply:
                 return round(boost, 2), f"volume={boost:.2f}dB"
         return 0.0, None
+    if mode == "target_mean":
+        target_mean = float(norm_cfg.get("target_mean_db", -27.5))
+        max_boost = float(norm_cfg.get("max_boost_db", 6.0))
+        max_cut = float(norm_cfg.get("max_cut_db", 8.0))
+        target_peak = float(norm_cfg.get("target_peak_db", -2.0))
+        min_apply = float(norm_cfg.get("min_apply_db", 0.3))
+        desired = target_mean - mean_v
+        if desired > 0:
+            diff = min(max_boost, desired, target_peak - max_v)
+        else:
+            diff = max(-max_cut, desired)
+        if abs(diff) > min_apply:
+            return round(diff, 2), f"volume={diff:.2f}dB"
+        return 0.0, None
     if mode == "peak":
         target_peak = float(norm_cfg.get("target_peak_db", -1.5))
         max_boost = float(norm_cfg.get("max_boost_db", 12.0))
@@ -732,13 +844,15 @@ def _compute_auto_boost_db(mean_v: float, max_v: float, norm_cfg: dict[str, Any]
         if abs(g) > 0.05:
             return round(g, 2), f"volume={g:.2f}dB"
         return 0.0, None
-    raise ValueError(f"Unsupported normalize mode '{mode}'. Expected safe_asmr|peak|loudnorm|fixed|none.")
+    raise ValueError(f"Unsupported normalize mode '{mode}'. Expected safe_asmr|target_mean|peak|loudnorm|fixed|none.")
 
 
 def _vocal_preset_filters(preset: str | None) -> list[str]:
     p = str(preset or "none").strip().lower()
     if p in ("", "none", "off"):
         return []
+    if p == "whisper_clean":
+        return ["highpass=f=85", "lowpass=f=13200"]
     if p == "asmr_dry":
         return [
             "highpass=f=75",
@@ -754,13 +868,18 @@ def _vocal_preset_filters(preset: str | None) -> list[str]:
             "equalizer=f=4200:t=q:w=1.4:g=-1.8",
             "acompressor=threshold=-20dB:ratio=2.0:attack=25:release=150:makeup=1.25",
         ]
-    raise ValueError(f"Unsupported vocal_preset '{preset}'. Expected none|asmr_dry|warm.")
+    raise ValueError(f"Unsupported vocal_preset '{preset}'. Expected none|whisper_clean|asmr_dry|warm.")
 
 
 def _pan_filters(pan_spec: dict[str, Any] | None, duration_sec: float) -> list[str]:
     if not pan_spec:
         return ["aformat=channel_layouts=stereo"]
-    if pan_spec["kind"] == "static":
+    kind = pan_spec.get("kind")
+    if kind == "raw":
+        return [str(pan_spec["expr"])]
+    if kind == "matrix":
+        return [f"pan=stereo|c0={float(pan_spec['l']):.4f}*c0|c1={float(pan_spec['r']):.4f}*c0"]
+    if kind == "static":
         p = float(pan_spec["value"])
         if p <= 0.0:
             l_gain = 1.0
@@ -782,6 +901,21 @@ def _pan_filters(pan_spec: dict[str, Any] | None, duration_sec: float) -> list[s
     ]
 
 
+def _tame_clicks_filter(tame_clicks: Any) -> str | None:
+    if not tame_clicks:
+        return None
+    limit = 0.50
+    attack = 2.0
+    release = 35.0
+    if isinstance(tame_clicks, dict):
+        limit = max(0.05, min(0.98, float(tame_clicks.get("limit", 0.50))))
+        attack = max(0.1, float(tame_clicks.get("attack", 2.0)))
+        release = max(5.0, float(tame_clicks.get("release", 35.0)))
+    elif isinstance(tame_clicks, (int, float)) and not isinstance(tame_clicks, bool):
+        limit = max(0.05, min(0.98, float(tame_clicks)))
+    return f"alimiter=limit={limit:.3f}:attack={attack:g}:release={release:g}:level=disabled"
+
+
 def process_segment_audio(
     raw_wav: Path,
     proc_wav: Path,
@@ -792,23 +926,65 @@ def process_segment_audio(
     gain_db: float | None = None,
     pan_spec: dict[str, Any] | None = None,
     speed: float | None = None,
-    trim_silence: bool | dict[str, Any] = False,
+    trim_silence: bool | str | dict[str, Any] = False,
     fade_in_ms: int = 0,
     fade_out_ms: int = 0,
     vocal_preset: str | None = None,
+    tame_clicks: Any = False,
 ) -> dict[str, Any]:
     """Run full per-segment FFmpeg DSP chain non-destructively (raw_wav -> proc_wav)."""
     ffmpeg = find_ffmpeg()
     raw_stats = analyze_audio(raw_wav, detect_silence=False)
     filters: list[str] = []
 
-    # 1. Optional leading/trailing silence trim
-    if trim_silence:
-        th = -45.0
+    preset_low = str(vocal_preset or "none").strip().lower()
+    is_whisper_clean = preset_low == "whisper_clean"
+
+    # 1. Vocal preset first when whisper_clean (band-limit before click tamer & gain)
+    if is_whisper_clean:
+        filters.extend(_vocal_preset_filters(vocal_preset))
+
+    # 2. Optional click/lip-smack peak tamer BEFORE gain boost
+    click_flt = _tame_clicks_filter(tame_clicks)
+    if click_flt:
+        filters.append(click_flt)
+
+    # 3. Optional tempo/speed change
+    if speed is not None and abs(float(speed) - 1.0) > 1e-4:
+        filters.extend(_atempo_chain(float(speed)))
+
+    # 4. Gain / Normalization
+    boost_applied = 0.0
+    if gain_db is not None:
+        g = float(gain_db)
+        if abs(g) > 0.05:
+            filters.append(f"volume={g:.2f}dB")
+            boost_applied = round(g, 2)
+    else:
+        # When click tamer ran, peak headroom is lower so target_mean works cleanly even on wet spikes
+        eff_max_v = min(raw_stats["max_volume_db"], -6.0) if click_flt else raw_stats["max_volume_db"]
+        boost_applied, norm_filter = _compute_auto_boost_db(
+            raw_stats["mean_volume_db"],
+            eff_max_v,
+            normalize_cfg,
+        )
+        if norm_filter:
+            filters.append(norm_filter)
+
+    # 5. Vocal preset (asmr_dry / warm) after gain
+    if not is_whisper_clean:
+        filters.extend(_vocal_preset_filters(vocal_preset))
+
+    # 6. Optional leading/trailing silence trim (after gain/EQ; whisper mode uses gentle -58dB threshold)
+    eff_trim = trim_silence
+    if not eff_trim and is_whisper_clean:
+        eff_trim = {"threshold_db": -58.0, "min_duration_sec": 0.05}
+    if eff_trim:
+        th = -58.0 if str(eff_trim).strip().lower() == "whisper" else -45.0
         dur_s = 0.05
-        if isinstance(trim_silence, dict):
-            th = float(trim_silence.get("threshold_db", -45.0))
-            dur_s = float(trim_silence.get("min_duration_sec", 0.05))
+        if isinstance(eff_trim, dict):
+            th = float(eff_trim.get("threshold_db", -45.0))
+            dur_s = float(eff_trim.get("min_duration_sec", 0.05))
         filters.extend(
             [
                 f"silenceremove=start_periods=1:start_duration={dur_s:.3f}:start_threshold={th:.1f}dB:detection=peak",
@@ -818,47 +994,27 @@ def process_segment_audio(
             ]
         )
 
-    # 2. Optional tempo/speed change
-    if speed is not None and abs(float(speed) - 1.0) > 1e-4:
-        filters.extend(_atempo_chain(float(speed)))
-
-    # 3. Gain / Normalization
-    boost_applied = 0.0
-    if gain_db is not None:
-        g = float(gain_db)
-        if abs(g) > 0.05:
-            filters.append(f"volume={g:.2f}dB")
-            boost_applied = round(g, 2)
-    else:
-        boost_applied, norm_filter = _compute_auto_boost_db(
-            raw_stats["mean_volume_db"],
-            raw_stats["max_volume_db"],
-            normalize_cfg,
-        )
-        if norm_filter:
-            filters.append(norm_filter)
-
-    # 4. Vocal preset (e.g. asmr_dry / warm)
-    filters.extend(_vocal_preset_filters(vocal_preset))
-
-    # 5. Estimate post-speed duration for fade_out & sweep
+    # 7. Estimate post-speed duration for fade_out & sweep
     eff_speed = float(speed) if (speed is not None and float(speed) > 0) else 1.0
     est_dur = max(0.1, raw_stats["duration_seconds"] / eff_speed)
 
-    # 6. Fade in / out
-    if fade_in_ms and int(fade_in_ms) > 0:
-        filters.append(f"afade=t=in:st=0:d={int(fade_in_ms) / 1000.0:.3f}")
+    # 8. Fade in / out (whisper_clean defaults to smooth 40ms fade-in)
+    eff_fade_in = int(fade_in_ms or 0)
+    if eff_fade_in == 0 and is_whisper_clean:
+        eff_fade_in = 40
+    if eff_fade_in > 0:
+        filters.append(f"afade=t=in:st=0:d={eff_fade_in / 1000.0:.3f}")
     if fade_out_ms and int(fade_out_ms) > 0:
         d_out = min(est_dur * 0.5, int(fade_out_ms) / 1000.0)
         st_out = max(0.0, est_dur - d_out)
         filters.append(f"afade=t=out:st={st_out:.3f}:d={d_out:.3f}")
 
-    # 7. Stereo pan or channel formatting
+    # 9. Stereo pan or channel formatting
     if target_channels == 2:
         filters.extend(_pan_filters(pan_spec, est_dur))
 
-    # 8. Gentle limiter if any positive gain or vocal chain was applied
-    if boost_applied > 0.0 or (vocal_preset and str(vocal_preset).lower() not in ("", "none", "off")):
+    # 10. Gentle limiter if any positive gain or vocal chain was applied
+    if boost_applied > 0.0 or (vocal_preset and preset_low not in ("", "none", "off")):
         filters.append("alimiter=limit=0.95")
 
     proc_wav.parent.mkdir(parents=True, exist_ok=True)
@@ -1230,19 +1386,764 @@ def apply_master_mix_and_encode(
         fc.append(f"[v]{lim}[out]")
 
     tmp_final = final_output.with_name(f".tmp_{final_output.name}")
-    cmd.extend(["-filter_complex", ";".join(fc), "-map", "[out]", "-ar", str(sample_rate), "-ac", str(channels)])
+    fc_text = ";\n".join(fc)
+    filter_script_path: Path | None = None
+    if len(fc_text) > 1200:
+        filter_script_path = final_output.with_name(f".tmp_{final_output.stem}_filter.txt")
+        filter_script_path.write_text(fc_text, encoding="utf-8")
+        cmd.extend(["-filter_complex_script", str(filter_script_path)])
+    else:
+        cmd.extend(["-filter_complex", ";".join(fc)])
+    cmd.extend(["-map", "[out]", "-ar", str(sample_rate), "-ac", str(channels)])
     if ext == ".mp3":
         cmd.extend(["-c:a", "libmp3lame", "-b:a", "192k"])
     else:
         cmd.extend(["-c:a", "pcm_s16le"])
     cmd.append(str(tmp_final))
 
-    res = run_subprocess(cmd, timeout=240)
+    try:
+        res = run_subprocess(cmd, timeout=240)
+    finally:
+        if filter_script_path is not None:
+            filter_script_path.unlink(missing_ok=True)
     if res.returncode != 0 or not tmp_final.is_file():
         tmp_final.unlink(missing_ok=True)
         raise RuntimeError(f"ffmpeg master mix failed: {res.stderr.strip()}")
     os.replace(tmp_final, final_output)
     return final_output
+
+
+def prep_se_stem(
+    src_path: Path,
+    out_wav: Path,
+    spec: dict[str, Any],
+    *,
+    sample_rate: int = 44100,
+) -> dict[str, Any]:
+    """Prepare a reusable mono SE stem (band-limited, peak-tamed, leveled to target_mean_db)."""
+    ffmpeg = find_ffmpeg()
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    role = str(spec.get("role") or "breath").strip().lower()
+    hp = int(spec.get("highpass_hz", 180 if role == "wet" else 120))
+    lp = int(spec.get("lowpass_hz", 2800 if role == "wet" else 7200))
+    tame_limit = spec.get("tame_limit")
+    max_sec = spec.get("max_sec")
+    target_mean_db = spec.get("target_mean_db")
+    explicit_gain_db = spec.get("gain_db")
+
+    # Pass 1: band-limit + optional trim + optional peak tamer
+    stage1 = out_wav.with_name(f".tmp_s1_{out_wav.name}")
+    f1 = [f"highpass=f={hp}", f"lowpass=f={lp}"]
+    if tame_limit is not None and float(tame_limit) > 0:
+        f1.append(f"alimiter=limit={float(tame_limit):.3f}:attack=2:release=40:level=disabled")
+    cmd1 = [ffmpeg, "-y", "-v", "error", "-i", str(src_path)]
+    if max_sec is not None and float(max_sec) > 0:
+        cmd1.extend(["-t", f"{float(max_sec):.3f}"])
+    cmd1.extend(["-af", ",".join(f1), "-ar", str(sample_rate), "-ac", "1", "-c:a", "pcm_s16le", str(stage1)])
+    res1 = run_subprocess(cmd1, timeout=120)
+    if res1.returncode != 0 or not stage1.is_file():
+        stage1.unlink(missing_ok=True)
+        raise RuntimeError(f"Failed prepping SE stem {src_path.name}: {res1.stderr.strip()}")
+
+    try:
+        s1_stats = analyze_audio(stage1, detect_silence=False)
+        gain_to_apply = 0.0
+        if explicit_gain_db is not None:
+            gain_to_apply = float(explicit_gain_db)
+        else:
+            tgt = float(target_mean_db) if target_mean_db is not None else (-42.5 if role == "wet" else -41.5)
+            gain_to_apply = max(-24.0, min(12.0, tgt - float(s1_stats["mean_volume_db"])))
+
+        tmp_final = out_wav.with_name(f".tmp_{out_wav.name}")
+        if abs(gain_to_apply) > 0.1:
+            res2 = run_subprocess(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(stage1),
+                    "-af",
+                    f"volume={gain_to_apply:.2f}dB",
+                    "-ar",
+                    str(sample_rate),
+                    "-ac",
+                    "1",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(tmp_final),
+                ],
+                timeout=120,
+            )
+            if res2.returncode != 0 or not tmp_final.is_file():
+                tmp_final.unlink(missing_ok=True)
+                raise RuntimeError(f"Failed leveling SE stem {src_path.name}: {res2.stderr.strip()}")
+            os.replace(tmp_final, out_wav)
+        else:
+            os.replace(stage1, out_wav)
+    finally:
+        stage1.unlink(missing_ok=True)
+
+    final_stats = analyze_audio(out_wav, detect_silence=False)
+    return {
+        "path": out_wav,
+        "role": role,
+        "duration_seconds": final_stats["duration_seconds"],
+        "mean_volume_db": final_stats["mean_volume_db"],
+        "max_volume_db": final_stats["max_volume_db"],
+    }
+
+
+def mix_binaural_timeline(
+    dialogue_items: list[dict[str, Any]],
+    se_stems_prepped: dict[str, dict[str, Any]],
+    final_output: Path,
+    *,
+    work_dir: Path,
+    sample_rate: int = 44100,
+    lead_in_ms: int = 250,
+    tail_pad_ms: int = 600,
+    pan_profile: str = "binaural_360",
+    se_cocoon: dict[str, Any] | None = None,
+    master_gain_db: float = 0.0,
+    master_limiter_limit: float = 0.92,
+    warnings_out: list[str] | None = None,
+) -> dict[str, Any]:
+    """Assemble non-overlapping 360-degree binaural dialogue + opposite-ear SE cocoon via -filter_complex_script."""
+    ffmpeg = find_ffmpeg()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    final_output.parent.mkdir(parents=True, exist_ok=True)
+
+    # 1. Build strict non-overlapping timeline
+    cursor = max(0.0, lead_in_ms / 1000.0)
+    timeline: list[dict[str, Any]] = []
+    for item in dialogue_items:
+        dur = float(item["duration_seconds"])
+        gap_s = max(0.0, int(item.get("gap_after_ms", 250)) / 1000.0)
+        start = round(cursor, 3)
+        end = round(cursor + dur, 3)
+        pan_spec = parse_pan_spec(item.get("pan") or "C", pan_profile=pan_profile)
+        assert pan_spec is not None
+        pan_flt = _pan_filters(pan_spec, dur)[0]
+        timeline.append(
+            {
+                "idx": item["idx"],
+                "role": item["role"],
+                "file": Path(item["file"]),
+                "start": start,
+                "end": end,
+                "dur": dur,
+                "pos": pan_spec.get("pos", "c"),
+                "pan_expr": pan_flt,
+                "se_layers": item.get("se_layers") if isinstance(item.get("se_layers"), list) else None,
+            }
+        )
+        cursor = end + gap_s
+    total_dur = round(cursor + max(0.2, tail_pad_ms / 1000.0), 3)
+
+    # 2. Resolve SE placement events (explicit per-segment se_layers OR auto_opposite cocoon)
+    cocoon_cfg = se_cocoon if isinstance(se_cocoon, dict) else {}
+    cocoon_mode = str(cocoon_cfg.get("mode") or ("auto_opposite" if cocoon_cfg else "none")).strip().lower()
+    breath_stem_names = [
+        str(n) for n in (cocoon_cfg.get("breath_stems") or [k for k, v in se_stems_prepped.items() if v.get("role") != "wet"])
+        if str(n) in se_stems_prepped
+    ]
+    wet_stem_name = str(cocoon_cfg.get("wet_stem") or "").strip()
+    if not wet_stem_name:
+        for k, v in se_stems_prepped.items():
+            if v.get("role") == "wet":
+                wet_stem_name = k
+                break
+    if wet_stem_name not in se_stems_prepped:
+        wet_stem_name = ""
+
+    layers_per_turn = max(1, min(3, int(cocoon_cfg.get("layers_per_turn", 2) or 2)))
+    include_wet_on = {str(p).strip().lower() for p in (cocoon_cfg.get("include_wet_on") or [])}
+    default_breath_gain = float(cocoon_cfg.get("breath_gain_db", -1.0))
+    default_wet_gain = float(cocoon_cfg.get("wet_gain_db", -1.5))
+    default_fade_in = float(cocoon_cfg.get("fade_in_sec", 1.0))
+    default_fade_out = float(cocoon_cfg.get("fade_out_sec", 1.2))
+
+    stem_cursors: dict[str, float] = {k: 0.0 for k in se_stems_prepped}
+    se_events: list[dict[str, Any]] = []
+
+    for turn_i, tr in enumerate(timeline):
+        if tr["se_layers"] is not None:
+            for layer_i, lyr in enumerate(tr["se_layers"]):
+                if not isinstance(lyr, dict):
+                    continue
+                sname = str(lyr.get("stem") or "").strip()
+                if sname not in se_stems_prepped:
+                    if warnings_out is not None:
+                        warnings_out.append(f"seg_{tr['idx']}: se_layer stem '{sname}' not found, skipped")
+                    continue
+                stem_dur = max(0.2, float(se_stems_prepped[sname]["duration_seconds"]))
+                off_s = max(0.0, float(lyr.get("offset_sec", 1.0)))
+                avail_turn = max(0.2, tr["dur"] - off_s)
+                req_dur = float(lyr.get("duration", lyr.get("dur", avail_turn)))
+                ev_dur = max(0.2, min(req_dur, avail_turn, stem_dur))
+                t_st = float(lyr.get("trim_start", 0.0))
+                if t_st + ev_dur > stem_dur:
+                    t_st = max(0.0, stem_dur - ev_dur)
+                l_pan = parse_pan_spec(lyr.get("pan") or "L", pan_profile=pan_profile)
+                se_events.append(
+                    {
+                        "stem": sname,
+                        "trim_start": round(t_st, 3),
+                        "dur": round(ev_dur, 3),
+                        "dst_start": round(tr["start"] + off_s, 3),
+                        "pan_expr": _pan_filters(l_pan, ev_dur)[0],
+                        "gain_db": float(lyr.get("gain_db", default_breath_gain)),
+                        "fade_in": float(lyr.get("fade_in_sec", default_fade_in)),
+                        "fade_out": float(lyr.get("fade_out_sec", default_fade_out)),
+                        "tag": f"se_s{tr['idx']}_{layer_i}",
+                    }
+                )
+        elif cocoon_mode == "auto_opposite" and (breath_stem_names or wet_stem_name):
+            opp_positions = OPPOSITE_EAR_MAP.get(tr["pos"], ["l", "r"])
+            for li in range(min(layers_per_turn, len(opp_positions), len(breath_stem_names))):
+                sname = breath_stem_names[(turn_i + li) % len(breath_stem_names)]
+                stem_dur = max(0.2, float(se_stems_prepped[sname]["duration_seconds"]))
+                off_s = min(tr["dur"] * 0.25, 0.8 + 0.5 * li)
+                ev_dur = max(0.2, min(tr["dur"] - off_s - 0.15, stem_dur))
+                if ev_dur < 0.25:
+                    continue
+                cur_t = stem_cursors[sname]
+                if cur_t + ev_dur > stem_dur:
+                    cur_t = 0.0
+                stem_cursors[sname] = round((cur_t + ev_dur * 0.7) % max(0.5, stem_dur), 3)
+                opp_pan = parse_pan_spec(opp_positions[li], pan_profile=pan_profile)
+                se_events.append(
+                    {
+                        "stem": sname,
+                        "trim_start": round(cur_t, 3),
+                        "dur": round(ev_dur, 3),
+                        "dst_start": round(tr["start"] + off_s, 3),
+                        "pan_expr": _pan_filters(opp_pan, ev_dur)[0],
+                        "gain_db": default_breath_gain - (0.5 * li),
+                        "fade_in": default_fade_in,
+                        "fade_out": default_fade_out,
+                        "tag": f"se_s{tr['idx']}_b{li}",
+                    }
+                )
+            if wet_stem_name and (not include_wet_on or tr["pos"] in include_wet_on):
+                stem_dur = max(0.2, float(se_stems_prepped[wet_stem_name]["duration_seconds"]))
+                off_s = min(tr["dur"] * 0.3, 1.5)
+                ev_dur = max(0.2, min(tr["dur"] - off_s - 0.2, stem_dur, 12.0))
+                if ev_dur >= 0.25:
+                    cur_t = stem_cursors[wet_stem_name]
+                    if cur_t + ev_dur > stem_dur:
+                        cur_t = 0.0
+                    stem_cursors[wet_stem_name] = round((cur_t + ev_dur * 0.6) % max(0.5, stem_dur), 3)
+                    w_pan = parse_pan_spec(tr["pos"], pan_profile=pan_profile)
+                    se_events.append(
+                        {
+                            "stem": wet_stem_name,
+                            "trim_start": round(cur_t, 3),
+                            "dur": round(ev_dur, 3),
+                            "dst_start": round(tr["start"] + off_s, 3),
+                            "pan_expr": _pan_filters(w_pan, ev_dur)[0],
+                            "gain_db": default_wet_gain,
+                            "fade_in": default_fade_in,
+                            "fade_out": default_fade_out,
+                            "tag": f"se_s{tr['idx']}_wet",
+                        }
+                    )
+
+    # 3. Build FFmpeg inputs & filter_complex_script
+    inputs: list[str] = []
+    fc_lines: list[str] = []
+    mix_labels: list[str] = []
+
+    for idx, tr in enumerate(timeline):
+        inputs.extend(["-i", str(tr["file"])])
+        delay_ms = int(round(tr["start"] * 1000))
+        lbl = f"dlg{idx}"
+        fc_lines.append(f"[{idx}:a]{tr['pan_expr']},adelay={delay_ms}|{delay_ms}[{lbl}]")
+        mix_labels.append(f"[{lbl}]")
+
+    used_stems = sorted({ev["stem"] for ev in se_events})
+    stem_input_idx: dict[str, int] = {}
+    stem_counts: dict[str, int] = {sn: sum(1 for ev in se_events if ev["stem"] == sn) for sn in used_stems}
+    stem_pad_cur: dict[str, int] = {sn: 0 for sn in used_stems}
+
+    for sn in used_stems:
+        in_i = len(timeline) + len(stem_input_idx)
+        stem_input_idx[sn] = in_i
+        inputs.extend(["-i", str(se_stems_prepped[sn]["path"])])
+        cnt = stem_counts[sn]
+        if cnt > 1:
+            pads = "".join(f"[st_{in_i}_{k}]" for k in range(cnt))
+            fc_lines.append(f"[{in_i}:a]asplit={cnt}{pads}")
+
+    for ev in se_events:
+        sn = ev["stem"]
+        in_i = stem_input_idx[sn]
+        if stem_counts[sn] > 1:
+            pad_idx = stem_pad_cur[sn]
+            stem_pad_cur[sn] += 1
+            src_pad = f"[st_{in_i}_{pad_idx}]"
+        else:
+            src_pad = f"[{in_i}:a]"
+        delay_ms = int(round(ev["dst_start"] * 1000))
+        fi = min(ev["fade_in"], ev["dur"] * 0.4)
+        fo = min(ev["fade_out"], ev["dur"] * 0.4)
+        fo_st = max(0.05, round(ev["dur"] - fo, 3))
+        fc_lines.append(
+            f"{src_pad}atrim=start={ev['trim_start']:.3f}:duration={ev['dur']:.3f},asetpts=PTS-STARTPTS,"
+            f"volume={ev['gain_db']:.2f}dB,afade=t=in:st=0:d={fi:.3f},afade=t=out:st={fo_st:.3f}:d={fo:.3f},"
+            f"{ev['pan_expr']},adelay={delay_ms}|{delay_ms}[{ev['tag']}]"
+        )
+        mix_labels.append(f"[{ev['tag']}]")
+
+    master_tail = []
+    if abs(master_gain_db) > 0.05:
+        master_tail.append(f"volume={master_gain_db:.2f}dB")
+    master_tail.append(f"alimiter=limit={master_limiter_limit:.3f}:attack=5:release=50")
+    fade_d = min(1.0, total_dur * 0.25)
+    fade_st = max(0.0, round(total_dur - fade_d - 0.1, 3))
+    master_tail.append(f"afade=t=out:st={fade_st:.3f}:d={fade_d:.3f}")
+
+    if len(mix_labels) == 1:
+        fc_lines.append(f"{mix_labels[0]}{','.join(master_tail)}[out]")
+    else:
+        fc_lines.append(
+            f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=longest:dropout_transition=0:normalize=0,"
+            f"{','.join(master_tail)}[out]"
+        )
+
+    filter_script = work_dir / "mix_filter.txt"
+    filter_script.write_text(";\n".join(fc_lines) + "\n", encoding="utf-8")
+
+    ext = final_output.suffix.lower() or ".wav"
+    tmp_final = final_output.with_name(f".tmp_{final_output.name}")
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        *inputs,
+        "-filter_complex_script",
+        str(filter_script),
+        "-map",
+        "[out]",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        "2",
+    ]
+    if ext == ".mp3":
+        cmd.extend(["-c:a", "libmp3lame", "-b:a", "192k"])
+    else:
+        cmd.extend(["-c:a", "pcm_s16le"])
+    cmd.append(str(tmp_final))
+
+    res = run_subprocess(cmd, timeout=300)
+    if res.returncode != 0 or not tmp_final.is_file():
+        tmp_final.unlink(missing_ok=True)
+        raise RuntimeError(f"ffmpeg binaural timeline mix failed: {res.stderr.strip()}")
+    os.replace(tmp_final, final_output)
+
+    return {
+        "filter_script": str(filter_script),
+        "total_duration_seconds": total_dur,
+        "timeline": [
+            {"idx": t["idx"], "role": t["role"], "pos": t["pos"], "start": t["start"], "end": t["end"], "dur": t["dur"]}
+            for t in timeline
+        ],
+        "se_event_count": len(se_events),
+    }
+
+
+def normalize_notify_config(raw_notify: Any, default_notify: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Normalize per-job or default notification config."""
+    if raw_notify is False:
+        return None
+    base = dict(default_notify) if isinstance(default_notify, dict) else {}
+    if raw_notify is None:
+        merged = base
+    elif isinstance(raw_notify, str):
+        s = raw_notify.strip()
+        if not s:
+            return None
+        merged = {**base, "conversation_id": s} if ANTIGRAVITY_UUID_RE.match(s) else {**base, "webhook_url": s}
+    elif isinstance(raw_notify, dict):
+        if raw_notify.get("enabled") is False:
+            return None
+        merged = {**base, **raw_notify}
+    else:
+        raise ValueError(f"Invalid notify config type: {type(raw_notify).__name__}")
+
+    conv_id = str(merged.get("conversation_id") or merged.get("session") or "").strip()
+    webhook_url = str(merged.get("webhook_url") or "").strip()
+    if not conv_id and not webhook_url:
+        return None
+    if conv_id and not ANTIGRAVITY_UUID_RE.match(conv_id):
+        raise ValueError(f"Invalid notify.conversation_id UUID: '{conv_id}'")
+    raw_events = merged.get("events")
+    if isinstance(raw_events, list) and raw_events:
+        events = [str(e).strip().lower() for e in raw_events if str(e).strip()]
+    else:
+        events = ["ready_for_qc", "done", "failed"]
+    return {
+        "conversation_id": conv_id or None,
+        "webhook_url": webhook_url or None,
+        "events": events,
+        "coalesce_ms": max(0, int(merged.get("coalesce_ms", 800))),
+        "busy_retry_sec": max(0.2, float(merged.get("busy_retry_sec", 1.5))),
+        "max_retries": max(1, int(merged.get("max_retries", 6))),
+        "label": str(merged.get("label") or "").strip() or None,
+        "title": str(merged.get("title") or "").strip() or None,
+        "skip_quota_guard": bool(merged.get("skip_quota_guard", False)),
+        "forbid_flash": bool(merged.get("forbid_flash", False)),
+    }
+
+
+def format_notify_batch_message(items: list[dict[str, Any]]) -> str:
+    """Format concise, actionable push notification text for 1 or N coalesced TTS jobs."""
+    if len(items) == 1:
+        it = items[0]
+        parts = [f"[TTS队列通知] job={it.get('job_id')} 状态={it.get('event')}"]
+        if it.get("label"):
+            parts.append(f"标签={it['label']}")
+        if it.get("duration_seconds") is not None:
+            parts.append(f"时长={it['duration_seconds']}s")
+        if it.get("total_cost_usd") is not None:
+            parts.append(f"费用=${it['total_cost_usd']}")
+        if it.get("output_audio"):
+            parts.append(f"成品={it['output_audio']}")
+        elif it.get("output_audios"):
+            parts.append(f"成品数={len(it['output_audios'])}")
+        if it.get("result_file"):
+            parts.append(f"回执={it['result_file']}")
+        warns = it.get("qc_warnings") or []
+        if warns:
+            parts.append(f"告警={len(warns)}条")
+        if it.get("error"):
+            parts.append(f"错误={str(it['error'])[:180]}")
+        hint = "请用 read_file 试听后 approve 或 retry。" if it.get("event") == "ready_for_qc" else "请查看回执并按需继续处理。"
+        return " | ".join(parts) + f"\n{hint}"
+
+    lines = [f"[TTS队列通知 共{len(items)}条]"]
+    for i, it in enumerate(items, start=1):
+        seg = f"{i}. job={it.get('job_id')} 状态={it.get('event')}"
+        if it.get("duration_seconds") is not None:
+            seg += f" 时长={it['duration_seconds']}s"
+        if it.get("output_audio"):
+            seg += f" 成品={it['output_audio']}"
+        if it.get("result_file"):
+            seg += f" 回执={it['result_file']}"
+        if it.get("error"):
+            seg += f" 错误={str(it['error'])[:120]}"
+        lines.append(seg)
+    return "\n".join(lines)
+
+
+class NotifyOutboxWorker:
+    """Non-blocking persisted notification outbox with coalescing, busy deferral, dedup, and 0%/503 circuit breaker."""
+
+    def __init__(
+        self,
+        runtime_dir: Path,
+        *,
+        wake_notify_script: Path,
+        node_exe: Path,
+        logger: RotatingLogger,
+        notify_sender: Callable[[str, str, list[dict[str, Any]], dict[str, Any]], dict[str, Any]] | None = None,
+        now_ms_fn: Callable[[], int] | None = None,
+    ) -> None:
+        self.runtime_dir = Path(runtime_dir)
+        self.outbox_dir = self.runtime_dir / "notify_outbox"
+        self.failed_dir = self.runtime_dir / "notify_failed"
+        self.sent_ids_path = self.runtime_dir / "notify_sent_ids.json"
+        self.wake_notify_script = Path(wake_notify_script)
+        self.node_exe = Path(node_exe)
+        self.logger = logger
+        self._notify_sender = notify_sender
+        self._now_ms = now_ms_fn or (lambda: int(time.time() * 1000))
+        self._wake_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._circuit_open_until: dict[str, int] = {}
+        self._sent_keys: list[str] = []
+        self._sent_set: set[str] = set()
+        self._lock = threading.Lock()
+
+    def ensure_dirs(self) -> None:
+        self.outbox_dir.mkdir(parents=True, exist_ok=True)
+        self.failed_dir.mkdir(parents=True, exist_ok=True)
+        if not self._sent_keys and self.sent_ids_path.is_file():
+            try:
+                loaded = json.loads(self.sent_ids_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    self._sent_keys = [str(x) for x in loaded[-500:]]
+                    self._sent_set = set(self._sent_keys)
+            except Exception:
+                pass
+
+    def _mark_sent(self, dedup_keys: list[str]) -> None:
+        for k in dedup_keys:
+            if k and k not in self._sent_set:
+                self._sent_keys.append(k)
+                self._sent_set.add(k)
+        if len(self._sent_keys) > 500:
+            self._sent_keys = self._sent_keys[-500:]
+            self._sent_set = set(self._sent_keys)
+        atomic_write_json(self.sent_ids_path, self._sent_keys)
+
+    def enqueue(self, notify_cfg: dict[str, Any], payload: dict[str, Any]) -> list[Path]:
+        """Persist 1 outbox item per configured target (antigravity conversation and/or webhook)."""
+        self.ensure_dirs()
+        event = str(payload.get("event") or "").strip().lower()
+        if event not in (notify_cfg.get("events") or []):
+            return []
+
+        now_ms = self._now_ms()
+        created_paths: list[Path] = []
+        targets: list[tuple[str, str]] = []
+        if notify_cfg.get("conversation_id"):
+            targets.append(("antigravity", f"ag:{notify_cfg['conversation_id']}"))
+        if notify_cfg.get("webhook_url"):
+            targets.append(("webhook", f"wh:{notify_cfg['webhook_url']}"))
+
+        with self._lock:
+            for ttype, tkey in targets:
+                dedup_raw = f"{tkey}|{payload.get('job_id')}|{event}|{payload.get('completed_at') or payload.get('failed_at') or ''}"
+                dedup_key = hashlib.sha256(dedup_raw.encode("utf-8")).hexdigest()[:24]
+                if dedup_key in self._sent_set:
+                    self.logger.log("INFO", "notify:dedup_skipped", {"job_id": payload.get("job_id"), "event": event, "target": tkey})
+                    continue
+                item_id = f"{now_ms}_{safe_job_id(str(payload.get('job_id') or 'job'))}_{dedup_key[:8]}"
+                item = {
+                    **payload,
+                    "id": item_id,
+                    "dedup_key": dedup_key,
+                    "target_type": ttype,
+                    "target_key": tkey,
+                    "conversation_id": notify_cfg.get("conversation_id") if ttype == "antigravity" else None,
+                    "webhook_url": notify_cfg.get("webhook_url") if ttype == "webhook" else None,
+                    "label": notify_cfg.get("label"),
+                    "title": notify_cfg.get("title"),
+                    "coalesce_ms": int(notify_cfg.get("coalesce_ms", 800)),
+                    "busy_retry_sec": float(notify_cfg.get("busy_retry_sec", 1.5)),
+                    "max_retries": int(notify_cfg.get("max_retries", 6)),
+                    "skip_quota_guard": bool(notify_cfg.get("skip_quota_guard", False)),
+                    "forbid_flash": bool(notify_cfg.get("forbid_flash", False)),
+                    "created_at_ms": now_ms,
+                    "next_attempt_at_ms": now_ms,
+                    "attempts": 0,
+                    "busy_deferrals": 0,
+                }
+                dest = self.outbox_dir / f"{item_id}.json"
+                atomic_write_json(dest, item)
+                created_paths.append(dest)
+                self.logger.log("INFO", "notify:enqueued", {"job_id": payload.get("job_id"), "event": event, "target": tkey})
+
+        if created_paths:
+            self._wake_event.set()
+        return created_paths
+
+    def _deliver_antigravity(self, conv_id: str, message: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        if not self.wake_notify_script.is_file():
+            return {"ok": False, "deferred": False, "reason": f"wake_notify_script_missing:{self.wake_notify_script}"}
+        node_bin = str(self.node_exe) if self.node_exe.is_file() else (shutil.which("node") or "node")
+        fd, tmp_txt = tempfile.mkstemp(prefix=".tts_notify_", suffix=".txt", dir=str(self.runtime_dir))
+        os.close(fd)
+        tmp_path = Path(tmp_txt)
+        try:
+            tmp_path.write_text(message, encoding="utf-8")
+            cmd = [node_bin]
+            if self.node_exe.is_file():
+                cmd.append("--disable-warning=ExperimentalWarning")
+            cmd.extend([str(self.wake_notify_script), "--session", conv_id, "--text-file", str(tmp_path)])
+            custom_title = next((str(it.get("title")).strip() for it in items if str(it.get("title") or "").strip()), "")
+            cmd.extend(["--title", custom_title or "TTS 队列通知"])
+            if any(bool(it.get("skip_quota_guard")) for it in items):
+                cmd.append("--skip-quota-guard")
+            if any(bool(it.get("forbid_flash")) for it in items):
+                cmd.append("--forbid-flash")
+            proc = run_subprocess(cmd, timeout=25)
+            parsed: dict[str, Any] = {}
+            if (proc.stdout or "").strip():
+                try:
+                    parsed = json.loads(proc.stdout.strip())
+                except json.JSONDecodeError:
+                    parsed = {"raw_stdout": proc.stdout.strip()[:300]}
+            parsed.setdefault("exit_code", proc.returncode)
+            if proc.returncode == 0 and parsed.get("ok") is not False:
+                parsed["ok"] = True
+                return parsed
+            if proc.returncode == 10:
+                return {"ok": False, "deferred": True, "busy": True, "reason": parsed.get("reason") or "session_busy", **parsed}
+            if proc.returncode == 11:
+                return {"ok": False, "deferred": True, "quota_blocked": True, "reason": parsed.get("reason") or "quota_exhausted", **parsed}
+            if proc.returncode == 12:
+                return {"ok": False, "deferred": True, "transient": True, "reason": parsed.get("reason") or "ls_unavailable", **parsed}
+            return {
+                "ok": False,
+                "deferred": False,
+                "reason": parsed.get("reason") or proc.stderr.strip() or f"exit_{proc.returncode}",
+                **parsed,
+            }
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    def _deliver_webhook(self, url: str, message: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        body = json.dumps({"text": message, "items": items, "sent_at": utc_now_iso()}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                code = int(getattr(resp, "status", 200))
+                if 200 <= code < 300:
+                    return {"ok": True, "http_status": code}
+                return {"ok": False, "deferred": code >= 500 or code == 429, "transient": True, "reason": f"http_{code}"}
+        except urllib.error.HTTPError as exc:
+            return {"ok": False, "deferred": exc.code >= 500 or exc.code == 429, "transient": True, "reason": f"http_{exc.code}"}
+        except Exception as exc:
+            return {"ok": False, "deferred": True, "transient": True, "reason": str(exc)}
+
+    def flush_once(self, *, ignore_coalesce: bool = False) -> list[dict[str, Any]]:
+        """Process ready outbox batches once. Returns per-target delivery outcomes."""
+        self.ensure_dirs()
+        now_ms = self._now_ms()
+        outcomes: list[dict[str, Any]] = []
+
+        with self._lock:
+            files = sorted(
+                [p for p in self.outbox_dir.glob("*.json") if p.is_file() and not p.name.startswith(".")],
+                key=lambda p: p.name,
+            )
+            groups: dict[str, list[tuple[Path, dict[str, Any]]]] = {}
+            for p in files:
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8-sig"))
+                    if not isinstance(data, dict):
+                        p.unlink(missing_ok=True)
+                        continue
+                except Exception:
+                    os.replace(p, self.failed_dir / p.name)
+                    continue
+                dk = str(data.get("dedup_key") or "")
+                if dk and dk in self._sent_set:
+                    p.unlink(missing_ok=True)
+                    continue
+                tkey = str(data.get("target_key") or "")
+                groups.setdefault(tkey, []).append((p, data))
+
+        for tkey, entries in groups.items():
+            # Circuit breaker check (0% quota / 503 cooldown)
+            open_until = self._circuit_open_until.get(tkey, 0)
+            if now_ms < open_until:
+                outcomes.append({"target": tkey, "action": "circuit_open", "until_ms": open_until})
+                continue
+
+            ready = [(p, d) for p, d in entries if int(d.get("next_attempt_at_ms", 0)) <= now_ms]
+            if not ready:
+                continue
+
+            coalesce_ms = max(int(d.get("coalesce_ms", 800)) for _, d in ready)
+            oldest_ms = min(int(d.get("created_at_ms", now_ms)) for _, d in ready)
+            newest_ms = max(int(d.get("created_at_ms", now_ms)) for _, d in ready)
+            if not ignore_coalesce and coalesce_ms > 0:
+                if (now_ms - newest_ms) < coalesce_ms and (now_ms - oldest_ms) < min(3000, coalesce_ms * 3):
+                    outcomes.append({"target": tkey, "action": "coalescing", "count": len(ready)})
+                    continue
+
+            items = [d for _, d in ready]
+            message = format_notify_batch_message(items)
+            ttype = str(items[0].get("target_type") or "antigravity")
+
+            if self._notify_sender is not None:
+                custom_title = next((str(it.get("title")).strip() for it in items if str(it.get("title") or "").strip()), "")
+                res = self._notify_sender(ttype, tkey, items, {"message": message, "title": custom_title or "TTS 队列通知"})
+            elif ttype == "antigravity":
+                res = self._deliver_antigravity(str(items[0].get("conversation_id") or ""), message, items)
+            else:
+                res = self._deliver_webhook(str(items[0].get("webhook_url") or ""), message, items)
+
+            if res.get("ok"):
+                with self._lock:
+                    self._mark_sent([str(d.get("dedup_key") or "") for d in items])
+                    for p, _ in ready:
+                        p.unlink(missing_ok=True)
+                self.logger.log("INFO", "notify:delivered", {"target": tkey, "count": len(items), "jobs": [d.get("job_id") for d in items]})
+                outcomes.append({"target": tkey, "action": "delivered", "count": len(items), "result": res})
+                continue
+
+            # Busy deferral (does NOT burn failure retries!)
+            if res.get("busy"):
+                retry_sec = max(0.2, float(items[0].get("busy_retry_sec", 1.5)))
+                next_ms = now_ms + int(retry_sec * 1000)
+                with self._lock:
+                    for p, d in ready:
+                        d["busy_deferrals"] = int(d.get("busy_deferrals", 0)) + 1
+                        d["next_attempt_at_ms"] = next_ms
+                        atomic_write_json(p, d)
+                self.logger.log("INFO", "notify:deferred_busy", {"target": tkey, "count": len(items), "retry_sec": retry_sec})
+                outcomes.append({"target": tkey, "action": "deferred_busy", "count": len(items), "retry_sec": retry_sec})
+                continue
+
+            # Quota / 503 circuit breaker
+            if res.get("quota_blocked"):
+                reset_at = int(res.get("resetAtMs") or 0)
+                cooldown_ms = 60_000
+                if reset_at > now_ms:
+                    cooldown_ms = min(300_000, max(15_000, reset_at - now_ms))
+                self._circuit_open_until[tkey] = now_ms + cooldown_ms
+                with self._lock:
+                    for p, d in ready:
+                        d["next_attempt_at_ms"] = now_ms + cooldown_ms
+                        d["last_error"] = res.get("reason")
+                        atomic_write_json(p, d)
+                self.logger.log("WARN", "notify:circuit_breaker_open", {"target": tkey, "reason": res.get("reason"), "cooldown_ms": cooldown_ms})
+                outcomes.append({"target": tkey, "action": "circuit_breaker_open", "reason": res.get("reason"), "cooldown_ms": cooldown_ms})
+                continue
+
+            # Transient / hard error with bounded exponential backoff
+            backoff_table = [2000, 5000, 15000, 30000, 60000, 60000]
+            with self._lock:
+                for p, d in ready:
+                    attempts = int(d.get("attempts", 0)) + 1
+                    max_r = int(d.get("max_retries", 6))
+                    d["attempts"] = attempts
+                    d["last_error"] = res.get("reason") or str(res)
+                    if not res.get("deferred") or attempts >= max_r:
+                        atomic_write_json(self.failed_dir / p.name, d)
+                        p.unlink(missing_ok=True)
+                        self.logger.log("ERROR", "notify:failed_permanent", {"target": tkey, "job_id": d.get("job_id"), "reason": d["last_error"]})
+                    else:
+                        delay_ms = backoff_table[min(attempts - 1, len(backoff_table) - 1)]
+                        d["next_attempt_at_ms"] = now_ms + delay_ms
+                        atomic_write_json(p, d)
+                        self.logger.log("WARN", "notify:retry_scheduled", {"target": tkey, "job_id": d.get("job_id"), "attempt": attempts, "delay_ms": delay_ms})
+            outcomes.append({"target": tkey, "action": "failed_or_retry", "count": len(items), "reason": res.get("reason")})
+
+        return outcomes
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run_loop, name="tts-notify-outbox", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout_sec: float = 3.0) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=timeout_sec)
+            self._thread = None
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.flush_once(ignore_coalesce=False)
+            except Exception as exc:
+                self.logger.log("ERROR", "notify:loop_error", {"error": str(exc)})
+            self._wake_event.wait(timeout=0.35)
+            self._wake_event.clear()
 
 
 class TTSQueueDaemon:
@@ -1256,6 +2157,9 @@ class TTSQueueDaemon:
         dispatch_group_bot_dir: Path | None = None,
         qq_runtime_dir: Path | None = None,
         dispatch_ctl_path: Path | None = None,
+        wake_notify_script: Path | None = None,
+        default_notify: dict[str, Any] | None = None,
+        notify_sender: Callable[[str, str, list[dict[str, Any]], dict[str, Any]], dict[str, Any]] | None = None,
         node_exe: Path | None = None,
         sfx_dir: Path | None = None,
         default_voice: str | None = None,
@@ -1279,6 +2183,12 @@ class TTSQueueDaemon:
         )
         self.qq_runtime_dir = Path(qq_runtime_dir if qq_runtime_dir is not None else cfg_settings["qq_runtime_dir"])
         self.dispatch_ctl_path = Path(dispatch_ctl_path if dispatch_ctl_path is not None else cfg_settings["dispatch_ctl_path"])
+        self.wake_notify_script = Path(
+            wake_notify_script if wake_notify_script is not None else cfg_settings["wake_notify_script"]
+        )
+        self.default_notify = (
+            dict(default_notify) if default_notify is not None else dict(cfg_settings.get("default_notify") or {})
+        )
         self.node_exe = Path(node_exe if node_exe is not None else cfg_settings["node_exe"])
         self.sfx_dir = Path(sfx_dir if sfx_dir is not None else cfg_settings["sfx_dir"])
         self.default_voice = str(default_voice if default_voice is not None else cfg_settings["default_voice"]).strip() or "Leda"
@@ -1315,6 +2225,13 @@ class TTSQueueDaemon:
         self.work_dir = self.queue_root / "work"
         self.runtime_dir = self.queue_root / "runtime"
         self.logger = RotatingLogger(self.runtime_dir / "daemon.log")
+        self.notifier = NotifyOutboxWorker(
+            self.runtime_dir,
+            wake_notify_script=self.wake_notify_script,
+            node_exe=self.node_exe,
+            logger=self.logger,
+            notify_sender=notify_sender,
+        )
 
         self.stats: dict[str, Any] = {
             "pid": os.getpid(),
@@ -1477,6 +2394,12 @@ class TTSQueueDaemon:
                 errors.extend(d_errs)
                 warnings.extend(d_warns)
 
+        if "notify" in job and job.get("notify") is not None:
+            try:
+                normalize_notify_config(job.get("notify"), None)
+            except ValueError as exc:
+                errors.append(str(exc))
+
         return errors, warnings
 
     def _validate_dispatch_config(self, dispatch: dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -1585,6 +2508,8 @@ class TTSQueueDaemon:
                     "trim_silence": item.get("trim_silence", (job.get("audio") or {}).get("trim_silence", False)),
                     "gap_after_ms": int(item["gap_after_ms"]) if item.get("gap_after_ms") is not None else default_gap,
                     "vocal_preset": item.get("vocal_preset"),
+                    "tame_clicks": item.get("tame_clicks", (job.get("audio") or {}).get("tame_clicks", False)),
+                    "se_layers": item.get("se_layers"),
                     "output_name": item.get("output_name"),
                 }
             )
@@ -1971,11 +2896,18 @@ class TTSQueueDaemon:
         bgm_cfg = audio_cfg.get("bgm", job.get("bgm"))
         sfx_preset = audio_cfg.get("sfx_preset", job.get("sfx_preset"))
         sfx_tracks = audio_cfg.get("sfx_tracks", job.get("sfx_tracks"))
+        se_stems_cfg = audio_cfg.get("se_stems") if isinstance(audio_cfg.get("se_stems"), dict) else None
+        se_cocoon_cfg = audio_cfg.get("se_cocoon") if isinstance(audio_cfg.get("se_cocoon"), dict) else None
+        pan_profile = str(
+            audio_cfg.get("pan_profile")
+            or ("binaural_360" if (se_stems_cfg or se_cocoon_cfg) else "standard")
+        ).strip().lower()
         crossfade_ms = int(audio_cfg.get("crossfade_ms", job.get("crossfade_ms", 0)) or 0)
-        lead_in_ms = int(audio_cfg.get("lead_in_ms", 0) or 0)
-        tail_pad_ms = int(audio_cfg.get("tail_pad_ms", 0) or 0)
+        lead_in_ms = int(audio_cfg.get("lead_in_ms", 250 if (se_stems_cfg or se_cocoon_cfg) else 0) or 0)
+        tail_pad_ms = int(audio_cfg.get("tail_pad_ms", 600 if (se_stems_cfg or se_cocoon_cfg) else 0) or 0)
         master_gain_db = float(audio_cfg.get("master_gain_db", 0.0) or 0.0)
         master_limiter = bool(audio_cfg.get("master_limiter", True))
+        master_limiter_limit = float(audio_cfg.get("master_limiter_limit", 0.92))
         out_format = str(audio_cfg.get("format") or job.get("output_format") or "wav").strip().lower().lstrip(".")
         if out_format not in ("wav", "mp3"):
             raise ValueError(f"Unsupported output format '{out_format}'. Expected wav|mp3.")
@@ -1985,6 +2917,7 @@ class TTSQueueDaemon:
         rem_by_key: dict[str, Any] = {}
         segment_reports: list[dict[str, Any]] = []
         output_audio_paths: list[Path] = []
+        timeline_info: dict[str, Any] | None = None
 
         if mode == "dialogue":
             srv = self._get_server()
@@ -2044,8 +2977,10 @@ class TTSQueueDaemon:
             custom_kana = job.get("custom_kana_replacements")
 
             # Determine output channels & sample rate
+            any_se_layers = any(isinstance(s.get("se_layers"), list) and len(s["se_layers"]) > 0 for s in segs)
+            use_binaural_timeline = mode == "concat" and bool(se_stems_cfg or se_cocoon_cfg or any_se_layers)
             any_pan = any(s.get("pan") is not None for s in segs)
-            has_bg = bool(bgm_cfg or sfx_preset or sfx_tracks)
+            has_bg = bool(bgm_cfg or sfx_preset or sfx_tracks or use_binaural_timeline)
             explicit_ch = audio_cfg.get("channels", job.get("channels"))
             if explicit_ch is not None:
                 target_channels = 2 if int(explicit_ch) == 2 else 1
@@ -2053,6 +2988,8 @@ class TTSQueueDaemon:
                 target_channels = 2 if (any_pan or has_bg) else 1
             default_sr = 44100 if has_bg else 24000
             target_sr = int(audio_cfg.get("sample_rate", job.get("sample_rate", default_sr)))
+            # When using unified binaural timeline mixer, prep dialogue clips in mono and pan in mix_filter.txt
+            seg_channels = 1 if use_binaural_timeline else target_channels
 
             # Load segment hash cache manifest
             manifest_path = job_work_dir / "cache_manifest.json"
@@ -2094,7 +3031,7 @@ class TTSQueueDaemon:
                 s["text"] = clean_text
                 qc_warnings.extend(text_warns)
 
-                pan_spec = parse_pan_spec(s.get("pan"))
+                pan_spec = parse_pan_spec(s.get("pan"), pan_profile=pan_profile)
                 sig = self._segment_signature(s)
                 raw_wav = job_work_dir / f"seg_{idx:02d}_raw.wav"
                 proc_wav = job_work_dir / f"seg_{idx:02d}_proc.wav"
@@ -2133,15 +3070,16 @@ class TTSQueueDaemon:
                     raw_wav,
                     proc_wav,
                     target_sample_rate=target_sr,
-                    target_channels=target_channels,
+                    target_channels=seg_channels,
                     normalize_cfg=seg_norm_cfg,
                     gain_db=s.get("gain_db"),
-                    pan_spec=pan_spec,
+                    pan_spec=None if use_binaural_timeline else pan_spec,
                     speed=s.get("speed"),
                     trim_silence=s.get("trim_silence", False),
                     fade_in_ms=s.get("fade_in_ms", 0),
                     fade_out_ms=s.get("fade_out_ms", 0),
                     vocal_preset=s.get("vocal_preset") or default_vocal_preset,
+                    tame_clicks=s.get("tame_clicks", False),
                 )
 
                 if max_seg_sec > 0 and seg_stats["duration_seconds"] > max_seg_sec:
@@ -2194,6 +3132,90 @@ class TTSQueueDaemon:
                     )
                     rep["output_audio"] = str(dest)
                     output_audio_paths.append(dest)
+            elif use_binaural_timeline:
+                # Prep reusable SE stems (file path, relative sfx_dir file, or cached inline TTS)
+                se_stems_prepped: dict[str, dict[str, Any]] = {}
+                for stem_name, stem_spec in (se_stems_cfg or {}).items():
+                    if not isinstance(stem_spec, dict):
+                        continue
+                    src_file: Path | None = None
+                    if isinstance(stem_spec.get("tts"), dict):
+                        st_tts = dict(stem_spec["tts"])
+                        st_v, st_k, _ = resolve_voice_and_key(
+                            st_tts.get("voice"),
+                            st_tts.get("key_name"),
+                            default_voice=self.default_voice,
+                            default_key_name=self.default_key_name,
+                            voice_aliases=self.voice_aliases,
+                        )
+                        st_seg = {
+                            "key_name": st_k,
+                            "voice": st_v,
+                            "model": str(st_tts.get("model") or "gemini-3.8-flash-tts"),
+                            "language_code": st_tts.get("language_code") or "ja-JP",
+                            "style": str(st_tts.get("style") or "Close-mic soft breathy ASMR vocal breathing only."),
+                            "text": str(st_tts.get("text") or "<breath> <sigh>"),
+                            "pitch_shift": float(st_tts.get("pitch_shift", 1.0)),
+                            "omit_voice": False,
+                            "ignore_budget": bool(st_tts.get("ignore_budget", False)),
+                        }
+                        st_sig = self._segment_signature(st_seg)
+                        st_raw = job_work_dir / f"se_{safe_job_id(stem_name)}_raw.wav"
+                        st_key = f"se:{stem_name}"
+                        if not no_cache and isinstance(manifest.get(st_key), dict) and manifest[st_key].get("sig") == st_sig and st_raw.is_file():
+                            pass
+                        else:
+                            st_res = self._call_tts_with_resilience(st_seg, st_raw)
+                            u = st_res.get("usage") or {}
+                            uk = str(u.get("key_name") or st_k or "default")
+                            cost_by_key[uk] = round(cost_by_key.get(uk, 0.0) + float(u.get("cost_usd") or 0.0), 6)
+                            if u.get("key_remaining_usd") is not None:
+                                rem_by_key[uk] = u.get("key_remaining_usd")
+                            manifest[st_key] = {"sig": st_sig, "updated_at": utc_now_iso()}
+                            atomic_write_json(manifest_path, manifest)
+                        src_file = st_raw
+                    else:
+                        raw_p = str(stem_spec.get("path") or stem_spec.get("file") or "").strip()
+                        if raw_p:
+                            cand = Path(raw_p)
+                            if not cand.is_absolute():
+                                cand = self.sfx_dir / cand
+                            if cand.is_file():
+                                src_file = cand
+                            else:
+                                qc_warnings.append(f"se_stem '{stem_name}' skipped (missing): {raw_p}")
+                    if src_file is not None:
+                        se_out = job_work_dir / f"se_{safe_job_id(stem_name)}_clean.wav"
+                        se_stems_prepped[stem_name] = prep_se_stem(src_file, se_out, stem_spec, sample_rate=target_sr)
+
+                dialogue_items = [
+                    {
+                        "idx": s["idx"],
+                        "role": s["role"],
+                        "file": pw,
+                        "duration_seconds": rep["duration_seconds"],
+                        "gap_after_ms": s.get("gap_after_ms", 250),
+                        "pan": s.get("pan") or "C",
+                        "se_layers": s.get("se_layers"),
+                    }
+                    for s, pw, rep in zip(segs, proc_wavs, segment_reports)
+                ]
+                final_path = self._resolve_final_output_path(job_id, job, out_format)
+                timeline_info = mix_binaural_timeline(
+                    dialogue_items,
+                    se_stems_prepped,
+                    final_path,
+                    work_dir=job_work_dir,
+                    sample_rate=target_sr,
+                    lead_in_ms=lead_in_ms,
+                    tail_pad_ms=tail_pad_ms,
+                    pan_profile=pan_profile,
+                    se_cocoon=se_cocoon_cfg,
+                    master_gain_db=master_gain_db,
+                    master_limiter_limit=master_limiter_limit,
+                    warnings_out=qc_warnings,
+                )
+                output_audio_paths.append(final_path)
             else:
                 stitched_wav = job_work_dir / "stitched_voice.wav"
                 stitch_segments(
@@ -2258,6 +3280,7 @@ class TTSQueueDaemon:
             "final_metrics": final_metrics[0] if len(final_metrics) == 1 else final_metrics,
             "total_duration_seconds": total_duration,
             "segments": segment_reports,
+            **({"binaural_timeline": timeline_info} if timeline_info is not None else {}),
             "qc_warnings": qc_warnings,
             "cost_by_key": cost_by_key,
             "total_cost_usd": round(sum(cost_by_key.values()), 6),
@@ -2356,7 +3379,7 @@ class TTSQueueDaemon:
         elif isinstance(job.get("segments"), list):
             merged["segments"] = job["segments"]
 
-        for key in ("audio", "dispatch", "qc_mode", "qc_checks", "defaults", "output_path", "output_wav"):
+        for key in ("audio", "dispatch", "notify", "qc_mode", "qc_checks", "defaults", "output_path", "output_wav"):
             if key in job:
                 if isinstance(job[key], dict) and isinstance(merged.get(key), dict):
                     merged[key] = {**merged[key], **job[key]}
@@ -2447,6 +3470,9 @@ class TTSQueueDaemon:
             self.stats["last_job_status"] = res.get("status") or "done"
             self.logger.log("INFO", "job:done", {"job_id": job_id, "status": res.get("status"), "cost_usd": res.get("total_cost_usd")})
             self.write_status(state="idle")
+
+            # Phase 1: Enqueue async push notification (non-blocking)
+            self._maybe_enqueue_notification(job, res)
             return res
 
         except Exception as exc:
@@ -2479,7 +3505,60 @@ class TTSQueueDaemon:
             self.stats["last_job_status"] = "failed"
             self.logger.log("ERROR", "job:failed", {"job_id": job_id, "error": str(exc)})
             self.write_status(state="idle")
+            self._maybe_enqueue_notification(job, {**err_payload, "status": "failed", "result_file": str(err_file)})
             return err_payload
+
+    def _maybe_enqueue_notification(self, job: dict[str, Any], res: dict[str, Any]) -> None:
+        try:
+            raw_notify = job.get("notify") if isinstance(job, dict) else None
+            # For approve/retry without explicit notify, inherit from base job if available
+            if raw_notify is None and isinstance(job, dict) and job.get("action") in ("approve", "retry"):
+                jid = safe_job_id(str(job.get("job_id") or ""))
+                for d in (self.done_dir, self.ready_dir, self.failed_dir):
+                    cand = d / f"{jid}.json"
+                    if cand.is_file():
+                        try:
+                            base_j = json.loads(cand.read_text(encoding="utf-8-sig"))
+                            if isinstance(base_j, dict) and base_j.get("notify") is not None:
+                                raw_notify = base_j.get("notify")
+                                break
+                        except Exception:
+                            pass
+            cfg = normalize_notify_config(raw_notify, self.default_notify)
+            if not cfg:
+                return
+            event = str(res.get("status") or ("done" if res.get("ok") else "failed")).strip().lower()
+            jid = str(res.get("job_id") or (job.get("job_id") if isinstance(job, dict) else ""))
+            res_file = res.get("result_file")
+            if not res_file:
+                if event == "ready_for_qc":
+                    res_file = str(self.ready_dir / f"{jid}.result.json")
+                elif event == "done":
+                    res_file = str(self.done_dir / f"{jid}.result.json")
+                else:
+                    res_file = str(self.failed_dir / f"{jid}.error.json")
+            self.notifier.enqueue(
+                cfg,
+                {
+                    "job_id": jid,
+                    "event": event,
+                    "ok": bool(res.get("ok")),
+                    "output_audio": res.get("output_audio"),
+                    "output_audios": res.get("output_audios"),
+                    "duration_seconds": res.get("total_duration_seconds"),
+                    "total_cost_usd": res.get("total_cost_usd"),
+                    "qc_warnings": res.get("qc_warnings") or [],
+                    "error": res.get("error"),
+                    "result_file": res_file,
+                    "completed_at": res.get("completed_at"),
+                    "failed_at": res.get("failed_at"),
+                },
+            )
+        except Exception as exc:
+            self.logger.log("WARN", "notify:enqueue_error", {"error": str(exc)})
+
+    def flush_notifications_once(self, *, ignore_coalesce: bool = True) -> list[dict[str, Any]]:
+        return self.notifier.flush_once(ignore_coalesce=ignore_coalesce)
 
     def drain_once(self) -> list[dict[str, Any]]:
         self.ensure_dirs()
@@ -2487,6 +3566,7 @@ class TTSQueueDaemon:
         results: list[dict[str, Any]] = []
         for p in self._list_pending_files():
             results.append(self.process_file(p))
+        self.notifier.flush_once(ignore_coalesce=True)
         self.write_status(state="idle")
         return results
 
@@ -2503,6 +3583,7 @@ class TTSQueueDaemon:
         signal.signal(signal.SIGINT, _on_signal)
         signal.signal(signal.SIGTERM, _on_signal)
 
+        self.notifier.start()
         try:
             recovered = self.recover_orphaned_processing()
             self.logger.log("INFO", "daemon:started", {"pid": os.getpid(), "queue_root": str(self.queue_root), "recovered": recovered})
@@ -2527,6 +3608,7 @@ class TTSQueueDaemon:
             self.write_status(state="stopped")
             return 0
         finally:
+            self.notifier.stop(timeout_sec=3.0)
             lock.release()
 
 
